@@ -1,0 +1,23 @@
+{
+  "name": "message-broker-fetch-session-limits-validator",
+  "version": "1.0.0",
+  "description": "Simulated fetch-session validator for partition-count, max_bytes truncation and offset continuation (Node.js 24, node:test)",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "test": "node --test",
+    "demo": "node bin/fetch-session-validator.js"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "keywords": [
+    "fetch-session",
+    "kafka-style",
+    "max-bytes",
+    "offset-continuation",
+    "rebalance",
+    "simulation"
+  ],
+  "license": "MIT"
+}
