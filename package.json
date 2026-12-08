@@ -6,7 +6,9 @@
   "main": "src/index.js",
   "scripts": {
     "test": "node --test",
-    "demo": "node bin/fetch-session-validator.js"
+    "demo": "node bin/fetch-session-validator.js",
+    "bench": "node bench/fetch-p99-benchmark.js",
+    "bench:json": "node bench/fetch-p99-benchmark.js --json"
   },
   "engines": {
     "node": ">=24.0.0"

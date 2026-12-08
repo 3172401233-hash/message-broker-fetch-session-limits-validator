@@ -17,6 +17,9 @@ import {
   summarizeRebalanceEvents,
 } from './rebalance.js';
 import { BROKER_ERROR } from './broker.js';
+import { BoundedArray } from './bounded.js';
+import { ConsumptionLedger } from './integrity.js';
+import { recordByteSize } from './model.js';
 
 export const FETCH_STATUS = Object.freeze({
   COMPLETE: 'complete',
@@ -313,11 +316,26 @@ export class FetchSessionValidator {
     this.ttlMs = options.ttlMs ?? 30_000;
     this.session = null;
     this.cursors = new Map();
+    this.maxRoundHistory = options.maxRoundHistory ?? 128;
+    this.maxRebalanceHistory = options.maxRebalanceHistory ?? 64;
+    this.maxRecoveryHistory = options.maxRecoveryHistory ?? 64;
+    this.maxDeliveredRecords = options.maxDeliveredRecords ?? 10_000;
+    this.maxDeliveryBytes = options.maxDeliveryBytes ?? 8 * 1024 * 1024;
+    this.maxPendingEvents = options.maxPendingEvents ?? 1024;
     this.deliveredRecords = [];
-    this.rebalanceLog = [];
+    this.deliveredRecordBytes = 0;
+    this.rebalanceLog = new BoundedArray(this.maxRebalanceHistory);
     this.eventQueue = [];
-    this.rounds = [];
-    this.recoveries = [];
+    this.rounds = new BoundedArray(this.maxRoundHistory);
+    this.recoveries = new BoundedArray(this.maxRecoveryHistory);
+    this.ledger = new ConsumptionLedger();
+    this.stats = {
+      roundsStarted: 0,
+      acceptedRounds: 0,
+      recordsDelivered: 0,
+      recoveries: 0,
+      eventsIngested: 0,
+    };
   }
 
   get keys() {
@@ -330,6 +348,15 @@ export class FetchSessionValidator {
 
   cursorSnapshot() {
     return Object.fromEntries(this.cursors);
+  }
+
+  setCursor(key, offset) {
+    if (!Number.isInteger(offset) || offset < 0) {
+      throw new RangeError(`Cursor offset for ${key} must be a non-negative integer, got ${JSON.stringify(offset)}`);
+    }
+    this.cursors.set(key, offset);
+    this.ledger.initialize(key, offset);
+    return offset;
   }
 
   createSession(partitions, options = {}) {
@@ -349,14 +376,21 @@ export class FetchSessionValidator {
     for (const key of this.session.keys) {
       // Cursors are client-owned and survive session recreation.
       if (!this.cursors.has(key)) this.cursors.set(key, startOffset);
+      this.ledger.initialize(key, this.cursors.get(key));
     }
     return { ...this.session };
   }
 
   ingestRebalance(event) {
     const normalized = normalizeRebalanceEvent(event);
+    if (this.eventQueue.length >= this.maxPendingEvents) {
+      throw new RangeError(
+        `Rebalance event queue is full (${this.maxPendingEvents}); drain fetch rounds before ingesting more events`,
+      );
+    }
     this.rebalanceLog.push(normalized);
     this.eventQueue.push(normalized);
+    this.stats.eventsIngested += 1;
     return normalized;
   }
 
@@ -382,6 +416,7 @@ export class FetchSessionValidator {
     const summary = summarizeRebalanceEvents([normalized]);
     for (const key of summary.added) {
       if (!this.cursors.has(key)) this.cursors.set(key, 0);
+      this.ledger.initialize(key, this.cursors.get(key));
     }
     if (this.session) {
       const updated = this.broker.updateSession(this.session.sessionId, this.session.epoch, {
@@ -407,6 +442,7 @@ export class FetchSessionValidator {
     // Rebalance events are consumed before building the request so an
     // expanded partition set is reflected in this very round.
     const events = this.processQueuedRebalanceEvents();
+    this.stats.roundsStarted += 1;
     const maxBytes = options.maxBytes ?? this.defaultMaxBytes;
     const keys = options.keys ? [...options.keys] : [...this.session.keys];
     const requested = keys.map((key) => ({ key, offset: this.cursors.get(key) ?? 0 }));
@@ -426,8 +462,14 @@ export class FetchSessionValidator {
       response,
       rebalanceEvents: events,
     });
-    this.recordDelivered(response);
-    this.advanceCursors(verdict);
+    // A round with an offset/session accounting error is not accepted: do not
+    // append its records to the delivery stream or move the continuation
+    // cursors. Recoverable error envelopes contain no records anyway.
+    if (verdict.valid) {
+      this.recordDelivered(response);
+      this.advanceCursors(verdict);
+      this.stats.acceptedRounds += 1;
+    }
     this.rounds.push(verdict);
     return verdict;
   }
@@ -437,9 +479,29 @@ export class FetchSessionValidator {
     for (const result of response.partitionResults ?? []) {
       for (const record of result.records ?? []) {
         // `record.key` is the message key; keep the partition key separate.
-        this.deliveredRecords.push({ ...record, partitionKey: result.key });
+        const delivery = { ...record, partitionKey: result.key };
+        this.deliveredRecords.push(delivery);
+        this.deliveredRecordBytes += delivery.size ?? recordByteSize(delivery);
+        this.stats.recordsDelivered += 1;
+        this.ledger.observe(delivery, result.key);
       }
     }
+    this.trimDeliveredRecords();
+  }
+
+  trimDeliveredRecords() {
+    // The count cap is the hard memory bound. The byte cap additionally trims
+    // old diagnostic records; one oversized retained record is allowed because
+    // splitting a record is not part of the fetch protocol.
+    while (
+      this.deliveredRecords.length > 1 &&
+      (this.deliveredRecords.length > this.maxDeliveredRecords ||
+        this.deliveredRecordBytes > this.maxDeliveryBytes)
+    ) {
+      const removed = this.deliveredRecords.shift();
+      this.deliveredRecordBytes -= removed.size ?? recordByteSize(removed);
+    }
+    if (this.deliveredRecordBytes < 0) this.deliveredRecordBytes = 0;
   }
 
   advanceCursors(verdict) {
@@ -449,6 +511,49 @@ export class FetchSessionValidator {
     for (const update of verdict.cursorUpdates) {
       this.cursors.set(update.key, update.to);
     }
+  }
+
+  recordRecovery(entry) {
+    this.recoveries.push(entry);
+    this.stats.recoveries += 1;
+    return entry;
+  }
+
+  integrityReport() {
+    return {
+      ...this.ledger.snapshot(),
+      cursorCount: this.cursors.size,
+      cursors: this.cursorSnapshot(),
+      deliveredLogRetained: this.deliveredRecords.length,
+      deliveredLogCapacity: this.maxDeliveredRecords,
+      deliveredBytesRetained: this.deliveredRecordBytes,
+      deliveredBytesCapacity: this.maxDeliveryBytes,
+      coordinatorStats: { ...this.stats },
+    };
+  }
+
+  memoryStats() {
+    return {
+      cursors: this.cursors.size,
+      activePartitions: this.session?.keys.length ?? 0,
+      eventQueue: this.eventQueue.length,
+      maxPendingEvents: this.maxPendingEvents,
+      roundsRetained: this.rounds.length,
+      maxRoundHistory: this.rounds.capacity,
+      rebalanceLogRetained: this.rebalanceLog.length,
+      maxRebalanceHistory: this.rebalanceLog.capacity,
+      recoveriesRetained: this.recoveries.length,
+      maxRecoveryHistory: this.recoveries.capacity,
+      deliveredRecordsRetained: this.deliveredRecords.length,
+      maxDeliveredRecords: this.maxDeliveredRecords,
+      deliveredBytesRetained: this.deliveredRecordBytes,
+      maxDeliveryBytes: this.maxDeliveryBytes,
+      ledger: this.ledger.snapshot(),
+      coordinatorStats: { ...this.stats },
+      broker: typeof this.broker.sessionMemoryStats === 'function'
+        ? this.broker.sessionMemoryStats()
+        : null,
+    };
   }
 
   /**
@@ -466,7 +571,7 @@ export class FetchSessionValidator {
     ) {
       const previous = { sessionId: this.session.sessionId, epoch: this.session.epoch };
       this.createSession([...this.session.keys], { maxBytes: options.maxBytes });
-      this.recoveries.push({
+      this.recordRecovery({
         type: 'create-session',
         reason: failureStatus,
         previous,
@@ -479,7 +584,7 @@ export class FetchSessionValidator {
 
     if (failureStatus === FETCH_STATUS.STALE_EPOCH) {
       const nextEpoch = first.responseEpoch ?? this.session.epoch + 1;
-      this.recoveries.push({
+      this.recordRecovery({
         type: 'adopt-epoch',
         previousEpoch: this.session.epoch,
         nextEpoch,
@@ -495,7 +600,7 @@ export class FetchSessionValidator {
       const updated = this.broker.updateSession(this.session.sessionId, this.session.epoch, {
         add: addedRefs,
       });
-      this.recoveries.push({
+      this.recordRecovery({
         type: 'update-session-partition-set',
         added: [...first.missingKeys],
       });

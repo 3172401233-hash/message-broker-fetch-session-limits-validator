@@ -14,6 +14,7 @@ import {
   partitionKey,
   recordByteSize,
 } from './model.js';
+import { BoundedArray, assertPositiveCapacity } from './bounded.js';
 
 export const BROKER_ERROR = Object.freeze({
   SESSION_EXPIRED: 'SESSION_EXPIRED',
@@ -86,10 +87,83 @@ export class SimulatedBroker {
     this.defaultMaxBytes = options.defaultMaxBytes ?? 1024 * 1024;
     this.defaultMaxPartitions = options.defaultMaxPartitions ?? 64;
     this.defaultTtlMs = options.defaultTtlMs ?? 30_000;
+    this.maxSessions = assertPositiveCapacity(options.maxSessions ?? 64, 'maxSessions');
+    this.evictionLog = new BoundedArray(options.evictionLogCapacity ?? 64);
+    this.sessionStats = {
+      createdCount: 0,
+      evictedCount: 0,
+      ttlEvictionCount: 0,
+      lruEvictionCount: 0,
+      manualDeleteCount: 0,
+    };
   }
 
   now() {
     return this.nowFn();
+  }
+
+  _recordEviction(sessionId, reason, details = {}) {
+    this.sessionStats.evictedCount += 1;
+    if (reason === 'ttl-expired') this.sessionStats.ttlEvictionCount += 1;
+    if (reason === 'lru-capacity') this.sessionStats.lruEvictionCount += 1;
+    this.evictionLog.push({ at: this.now(), sessionId, reason, ...details });
+  }
+
+  _deleteSession(sessionId, reason, details = {}) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    this.sessions.delete(sessionId);
+    if (reason === 'manual') this.sessionStats.manualDeleteCount += 1;
+    else this._recordEviction(sessionId, reason, details);
+    return true;
+  }
+
+  _noteSessionUse(sessionId) {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    // Map insertion order is the LRU order; move a used session to the end.
+    this.sessions.delete(sessionId);
+    this.sessions.set(sessionId, session);
+  }
+
+  sweepExpiredSessions(now = this.now()) {
+    let removed = 0;
+    for (const [sessionId, session] of this.sessions) {
+      if (session.isExpired(now)) {
+        this._deleteSession(sessionId, 'ttl-expired', { epoch: session.epoch });
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  _acquireSessionSlot(now) {
+    if (this.sessions.size < this.maxSessions) return;
+    this.sweepExpiredSessions(now);
+    if (this.sessions.size >= this.maxSessions) {
+      const oldestSessionId = this.sessions.keys().next().value;
+      const oldest = this.sessions.get(oldestSessionId);
+      this._deleteSession(oldestSessionId, 'lru-capacity', {
+        epoch: oldest?.epoch ?? null,
+        partitionCount: oldest?.partitions.size ?? 0,
+      });
+    }
+  }
+
+  sessionMemoryStats() {
+    let registeredPartitions = 0;
+    for (const session of this.sessions.values()) {
+      registeredPartitions += session.partitions.size;
+    }
+    return {
+      sessionCount: this.sessions.size,
+      maxSessions: this.maxSessions,
+      registeredPartitionCount: registeredPartitions,
+      evictionLogLength: this.evictionLog.length,
+      evictionLogCapacity: this.evictionLog.capacity,
+      evictionLog: this.evictionLog.toArray(),
+      ...this.sessionStats,
+    };
   }
 
   addTopic(topic) {
@@ -135,6 +209,7 @@ export class SimulatedBroker {
       throw new RangeError('ttlMs must be a non-negative integer');
     }
     const now = this.now();
+    this._acquireSessionSlot(now);
     const sessionId = ++this.sessionSequence;
     const session = new FetchSessionState({
       id: sessionId,
@@ -146,6 +221,7 @@ export class SimulatedBroker {
       now,
     });
     this.sessions.set(sessionId, session);
+    this.sessionStats.createdCount += 1;
     return {
       ...session.snapshot(),
       maxBytes,
@@ -165,7 +241,7 @@ export class SimulatedBroker {
     }
     const now = this.now();
     if (session.isExpired(now)) {
-      this.sessions.delete(sessionId);
+      this._deleteSession(sessionId, 'ttl-expired', { epoch: session.epoch });
       throw new BrokerProtocolError(BROKER_ERROR.SESSION_EXPIRED, `session ${sessionId} expired`, {
         epoch: session.epoch,
       });
@@ -187,16 +263,18 @@ export class SimulatedBroker {
     }
     session.epoch += 1;
     session.touch(now);
+    this._noteSessionUse(sessionId);
     this.updateCount += 1;
     return session.snapshot();
   }
 
   expireSession(sessionId) {
-    return this.sessions.delete(sessionId);
+    return this._deleteSession(sessionId, 'manual');
   }
 
   clearSessions() {
     this.sessions.clear();
+    this.evictionLog.clear();
   }
 
   fetch(request = {}) {
@@ -213,7 +291,7 @@ export class SimulatedBroker {
     }
     const now = this.now();
     if (session.isExpired(now)) {
-      this.sessions.delete(sessionId);
+      this._deleteSession(sessionId, 'ttl-expired', { epoch: session.epoch });
       return errorEnvelope(
         BROKER_ERROR.SESSION_EXPIRED,
         sessionId,
@@ -237,6 +315,7 @@ export class SimulatedBroker {
     const maxPartitionBytes =
       request.maxPartitionBytes != null ? request.maxPartitionBytes : maxBytes;
     session.touch(now);
+    this._noteSessionUse(sessionId);
 
     const requested = [];
     const seenKeys = new Set();
